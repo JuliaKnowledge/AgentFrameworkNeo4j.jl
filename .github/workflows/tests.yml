@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Julia ${{ matrix.julia-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        julia-version: ['1.11', '1.12']
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia-version }}
+      - uses: julia-actions/cache@v2
+
+      # AgentFramework.jl is unregistered; clone a sibling checkout so
+      # Pkg.develop can resolve it against the commit pinned in our
+      # CI matrix. Adjust the ref once AgentFramework.jl is registered.
+      - name: Check out AgentFramework.jl
+        uses: actions/checkout@v4
+        with:
+          repository: JuliaKnowledge/AgentFramework.jl
+          path: AgentFramework.jl
+          fetch-depth: 1
+
+      - name: Run tests
+        run: |
+          julia --project=. -e '
+            using Pkg
+            Pkg.develop(path="AgentFramework.jl")
+            Pkg.instantiate()
+            Pkg.test()'
