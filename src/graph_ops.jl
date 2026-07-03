@@ -187,17 +187,31 @@ function find_related(
     stmt = """
     MATCH path = (src {uuid: \$uuid})-[$rel_frag*1..$(Int(depth))]->(neighbour)
     $expired_filter
-    WITH neighbour, path, length(path) AS hop, last(relationships(path)) AS last_rel
+    WITH neighbour, length(path) AS hop, last(relationships(path)) AS last_rel
+    ORDER BY hop ASC
+    WITH neighbour,
+         collect(hop)[1] AS hop,
+         collect(last_rel { .* })[1] AS relationship
     RETURN neighbour { .* } AS entity,
-           hop        AS hop,
-           last_rel { .* } AS relationship
+           hop AS hop,
+           relationship AS relationship
     LIMIT \$__limit
     """
     params = Dict{String, Any}("uuid" => String(uuid), "__limit" => Int(limit))
     rows = cypher_query(client, stmt; parameters = params)
 
     out = Vector{Dict{String, Any}}()
+    seen = Set{String}()
     for r in rows
+        entity = get(r, "entity", nothing)
+        if entity isa AbstractDict
+            uuid_key = get(entity, "uuid", nothing)
+            if uuid_key !== nothing
+                key = String(uuid_key)
+                key in seen && continue
+                push!(seen, key)
+            end
+        end
         push!(out, Dict{String, Any}(
             "entity" => r["entity"],
             "hop" => r["hop"],

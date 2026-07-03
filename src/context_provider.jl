@@ -89,14 +89,13 @@ function _format_entity(entity)::Union{Nothing, String}
     entity isa AbstractDict || return nothing
     name = get(entity, "name", nothing)
     uuid = get(entity, "uuid", nothing)
-    label = get(entity, "__label__", nothing)
     bits = String[]
     name !== nothing && push!(bits, String(name))
     if uuid !== nothing
         push!(bits, "(uuid=$(String(uuid)))")
     end
     isempty(bits) && return nothing
-    label === nothing ? join(bits, " ") : string(label, ": ", join(bits, " "))
+    return join(bits, " ")
 end
 
 function _format_relationship(rel)::Union{Nothing, String}
@@ -140,6 +139,67 @@ function _latest_user_query(ctx::SessionContext)::Union{Nothing, String}
     return nothing
 end
 
+function _context_text_chunks(value)::Vector{String}
+    if value === nothing
+        return String[]
+    elseif value isa AbstractString
+        return [String(value)]
+    elseif value isa AbstractDict
+        parts = String[]
+        for (k, v) in pairs(value)
+            push!(parts, String(k))
+            append!(parts, _context_text_chunks(v))
+        end
+        return parts
+    elseif value isa AbstractVector
+        parts = String[]
+        for item in value
+            append!(parts, _context_text_chunks(item))
+        end
+        return parts
+    else
+        return [string(value)]
+    end
+end
+
+function _query_terms(query::AbstractString)::Vector{String}
+    terms = String[]
+    for raw in split(lowercase(String(query)), r"[^[:alnum:]_]+")
+        isempty(raw) && continue
+        length(raw) <= 1 && continue
+        push!(terms, raw)
+    end
+    unique!(terms)
+    return terms
+end
+
+function _query_score(row::AbstractDict, terms::AbstractVector{<:AbstractString})::Int
+    isempty(terms) && return 0
+    haystack = lowercase(join(_context_text_chunks(row), " "))
+    score = 0
+    for term in terms
+        occursin(term, haystack) && (score += 1)
+    end
+    return score
+end
+
+function _trim_rows_for_query(rows::Vector{Dict{String, Any}},
+                              query::Union{Nothing, AbstractString},
+                              limit::Int)::Vector{Dict{String, Any}}
+    isempty(rows) && return rows
+    query === nothing && return rows[1:min(limit, length(rows))]
+
+    terms = _query_terms(query)
+    isempty(terms) && return rows[1:min(limit, length(rows))]
+
+    ranked = [(row = row,
+               score = _query_score(row, terms),
+               hop = Int(get(row, "hop", typemax(Int))),
+               idx = idx) for (idx, row) in enumerate(rows)]
+    sort!(ranked; by = item -> (-item.score, item.hop, item.idx))
+    return [item.row for item in ranked[1:min(limit, length(ranked))]]
+end
+
 function before_run!(
     provider::Neo4jContextProvider,
     agent,
@@ -156,13 +216,15 @@ function before_run!(
     state["last_query"] = query
     state["seed_uuid"] = seed_str
 
+    fetch_limit = query === nothing ? provider.limit : max(provider.limit, provider.limit * 3)
     rows = find_related(
         provider.client, seed_str;
         relationship_type = provider.relationship_type,
         depth = provider.depth,
-        limit = provider.limit,
+        limit = fetch_limit,
         include_expired = provider.include_expired,
     )
+    rows = _trim_rows_for_query(rows, query, provider.limit)
     state["last_result_count"] = length(rows)
 
     context_text = _format_graph_context(rows, provider.context_prompt)

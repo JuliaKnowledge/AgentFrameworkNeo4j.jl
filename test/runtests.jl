@@ -85,6 +85,11 @@ end
         basic = Neo4jClient(; user = "u", password = "p")
         headers = AgentFrameworkNeo4j._neo4j_headers(basic)
         @test startswith(_header_value(headers, "Authorization"), "Basic ")
+
+        withenv("NEO4J_DATABASE" => "envdb") do
+            env_client = Neo4jClient()
+            @test env_client.database == "envdb"
+        end
     end
 
     @testset "cypher_query decodes rows" begin
@@ -109,6 +114,20 @@ end
         _, runner = _capture_runner([_error_response("Neo.ClientError.Statement.SyntaxError", "boom")])
         client = Neo4jClient(; base_url = "http://x", user = "u", password = "p", request_runner = runner)
         @test_throws Neo4jError cypher_query(client, "BAD CYPHER")
+    end
+
+    @testset "cypher_query wraps transport and JSON failures" begin
+        transport_client = Neo4jClient(;
+            base_url = "http://x",
+            user = "u",
+            password = "p",
+            request_runner = (args...; kwargs...) -> error("socket closed"),
+        )
+        @test_throws Neo4jError cypher_query(transport_client, "RETURN 1")
+
+        _, bad_json_runner = _capture_runner([HTTP.Response(200, "not json")])
+        json_client = Neo4jClient(; base_url = "http://x", user = "u", password = "p", request_runner = bad_json_runner)
+        @test_throws Neo4jError cypher_query(json_client, "RETURN 1")
     end
 
     @testset "ping succeeds on RETURN 1" begin
@@ -204,6 +223,27 @@ end
         @test out[1]["hop"] == 1
     end
 
+    @testset "find_related deduplicates neighbours" begin
+        dup_rows = [
+            Dict{String,Any}(
+                "entity" => Dict("uuid" => "u2", "name" => "Bob"),
+                "hop" => 1,
+                "relationship" => Dict("valid_at" => "2026-01-01T00:00:00.000Z"),
+            ),
+            Dict{String,Any}(
+                "entity" => Dict("uuid" => "u2", "name" => "Bob"),
+                "hop" => 2,
+                "relationship" => Dict("valid_at" => "2026-01-02T00:00:00.000Z"),
+            ),
+        ]
+        _, runner = _capture_runner([_tx_response(dup_rows; columns = ["entity", "hop", "relationship"])])
+        client = Neo4jClient(; base_url = "http://x", user = "u", password = "p", request_runner = runner)
+
+        out = find_related(client, "u1"; limit = 5)
+        @test length(out) == 1
+        @test out[1]["entity"]["uuid"] == "u2"
+    end
+
     @testset "expire_relationships! sets expired_at" begin
         calls, runner = _capture_runner([
             _tx_response([Dict{String,Any}("updated" => 3)]; columns = ["updated"]),
@@ -251,6 +291,41 @@ end
         @test length(ctx_msgs) == 1
         @test occursin("Bob", ctx_msgs[1].text)
         @test occursin("hop 1", ctx_msgs[1].text)
+    end
+
+    @testset "Neo4jContextProvider prioritizes rows matching the user query" begin
+        rows = [
+            Dict{String,Any}(
+                "entity" => Dict("uuid" => "u2", "name" => "Bob", "city" => "Seattle"),
+                "hop" => 1,
+                "relationship" => Dict("kind" => "colleague"),
+            ),
+            Dict{String,Any}(
+                "entity" => Dict("uuid" => "u3", "name" => "Alice", "city" => "Portland"),
+                "hop" => 2,
+                "relationship" => Dict("kind" => "friend"),
+            ),
+        ]
+        _, runner = _capture_runner([_tx_response(rows; columns = ["entity", "hop", "relationship"])])
+        client = Neo4jClient(; base_url = "http://x", user = "u", password = "p", request_runner = runner)
+
+        provider = Neo4jContextProvider(
+            client = client,
+            seed_uuid_fn = session -> "u1",
+            depth = 2,
+            limit = 1,
+        )
+
+        session = AgentSession(id = "s1")
+        ctx = SessionContext(input_messages = [Message(:user, "Who is in Portland?")])
+        state = Dict{String, Any}()
+
+        before_run!(provider, nothing, session, ctx, state)
+
+        ctx_msgs = ctx.context_messages["Neo4jContextProvider"]
+        @test length(ctx_msgs) == 1
+        @test occursin("Alice", ctx_msgs[1].text)
+        @test !occursin("Seattle", ctx_msgs[1].text)
     end
 
     @testset "Neo4jContextProvider skips when seed returns nothing" begin

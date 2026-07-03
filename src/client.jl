@@ -28,7 +28,7 @@ function _strip_trailing_slashes(text::AbstractString)::String
 end
 
 """
-    Neo4jClient(; base_url=nothing, database="neo4j", user=nothing,
+    Neo4jClient(; base_url=nothing, database=nothing, user=nothing,
                   password=nothing, token=nothing,
                   request_runner=_default_neo4j_request)
 
@@ -75,7 +75,7 @@ end
 
 function Neo4jClient(;
     base_url::Union{Nothing, AbstractString} = nothing,
-    database::AbstractString = DEFAULT_NEO4J_DATABASE,
+    database::Union{Nothing, AbstractString} = nothing,
     user::Union{Nothing, AbstractString} = nothing,
     password::Union{Nothing, AbstractString} = nothing,
     token::Union{Nothing, AbstractString} = nothing,
@@ -150,7 +150,15 @@ end
 function _read_payload(response::HTTP.Response)
     body_text = strip(String(response.body))
     isempty(body_text) && return nothing
-    return JSON3.read(body_text)
+    try
+        return JSON3.read(body_text)
+    catch err
+        throw(Neo4jError(
+            "Neo4j returned an invalid JSON payload: $(sprint(showerror, err))",
+            response.status,
+            body_text,
+        ))
+    end
 end
 
 """

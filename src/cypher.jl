@@ -66,11 +66,18 @@ end
 # Override throw to attach status from Neo4jError raised by client
 function _post_cypher(client::Neo4jClient, statements::AbstractVector)
     body = Dict{String, Any}("statements" => collect(statements))
-    response = client.request_runner(
-        "POST", _commit_url(client);
-        headers = _neo4j_headers(client),
-        body = body,
-    )
+    response = try
+        client.request_runner(
+            "POST", _commit_url(client);
+            headers = _neo4j_headers(client),
+            body = body,
+        )
+    catch err
+        err isa Neo4jError && rethrow()
+        throw(Neo4jError(
+            "Neo4j request failed for POST $(_commit_url(client)): $(sprint(showerror, err))"
+        ))
+    end
     payload = _read_payload(response)
     return _decode_results(payload)
 end
